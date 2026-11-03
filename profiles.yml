@@ -3,5 +3,5 @@ package_health:
     dev:
       type: duckdb
       path: packages.duckdb
-      threads: 1
+      threads: 8
   target: dev
