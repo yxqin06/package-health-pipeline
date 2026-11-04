@@ -1,11 +1,10 @@
 # put your prefect flow here
-import os, json, time
+import os, json, time, httpx, pandas as pd, duckdb, logging
 from pathlib import Path
 from prefect import flow, task, get_run_logger
 from prefect.blocks.system import Secret
 import httpx
 from datetime import datetime, timezone
-import logging
 
 REPOS = ["networkx/networkx"] # Set A: numpy, statsmodels, networkx. add the other 2 back in later
 WINDOW_START = "2026-01-01T00:00:00Z" # switch back to 2024-01-01T00:00:00Z at the end
@@ -123,7 +122,7 @@ def fetch_endpoint(repo, endpoint, url, params=None, stop=None):
         url, params, page = next_url, None, page + 1
     return records, requests_made
 
-# TASK 1 
+# -----------------TASK 1----------------------------------
 @task(retries=3, retry_delay_seconds=[30, 120, 600])
 def extract():
     log = Tasklog("extract")
@@ -156,14 +155,80 @@ def extract():
             folder = RAW / repo.replace("/", "__") / endpoint
             if not any(folder.rglob("page_*.json")):
                 raise RuntimeError(f"No landing files for {repo} {endpoint}")
-# TASK 2-6
+# -----------------TASK 2---------------------------
+
+DB = "packages.duckdb"
+
+# MAPPING FROM ENDPOINT TO TABLE
+# folder name -> (table, natural key, updated_at field)
+# from readme natural keys: sha for commits, number for PRs, id for the rest
+TABLES = {
+    "commits": ("raw_commits",  lambda r: r["sha"], lambda r: r["commit"]["committer"]["date"]),
+    "pulls":    ("raw_pull_requests", lambda r: str(r["number"]),   lambda r: r["updated_at"]),
+    "reviews":  ("raw_pr_reviews",  lambda r: str(r["id"]), lambda r: r.get("submitted_at")),
+    "releases": ("raw_releases",    lambda r: str(r["id"]), lambda r: r.get("published_at")),
+}
+
+# CREATE TABLES
+def create_tables(con):
+    for table, _, _ in TABLES.values(): # uses _ to ignore this part of the tuple
+        con.execute(f"""
+            CREATE TABLE IF NOT EXISTS {table} (
+                repo VARCHAR, id VARCHAR, updated_at TIMESTAMP, fetched_at TIMESTAMP,
+                source_file VARCHAR, payload JSON,
+                PRIMARY KEY (repo, id))""")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS _load_state (
+                repo VARCHAR, endpoint VARCHAR, max_updated_at TIMESTAMP, loaded_at TIMESTAMP,
+                PRIMARY KEY (repo, endpoint))""")
+
+# READ ROWS
+def read_rows():
+    rows = {table: [] for table, _, _ in TABLES.values()}
+    for path in sorted(RAW.rglob("page_*.json")):
+        saved = load_page(path)
+        if saved is None:
+            raise RuntimeError("fCorrupt landing file: {path}")
+        table, get_id, get_updated = TABLES[saved["endpoint"].split("/")[0]]
+        for record in saved["data"]:
+            rows[table].append((saved["repo"], get_id(record), get_updated(record),
+                                saved["fetched_at"], str(path), json.dumps(record)))
+    return rows
+
+# LOAD
+@task(retries=2, retry_delay_seconds=10)
+def load():
+    log = Tasklog("load")
+    with duckdb.connect(DB) as con: # closes database when the block ends, even after error bc duckdb allows one writer at a time
+        create_tables(con)
+        for table, table_rows in read_rows().items():
+            before = con.sql(f"SELECT count(*) FROM {table}").fetchall()[0][0]
+            df = pd.DataFrame(table_rows,columns=["repo", "id", "updated_at", "fetched_at", "source_file", "payload"])
+            con.execute(f"""
+                INSERT OR REPLACE INTO {table}
+                SELECT repo, id, updated_at::TIMESTAMP, fetched_at::TIMESTAMP, source_file, payload::JSON
+                FROM df
+                QUALIFY row_number() OVER (PARTITION by repo, id ORDER BY fetched_at DESC) = 1""") # the same PR can appear on 2 pages, if it gets updated while paginating, it moves up the sort order. qualify filters on result of window function (WHERE)
+
+            after = con.sql(f"SELECT count(*) FROM {table}").fetchall()[0][0]
+            log.info(f"{table}: {len(df)} records read, rows {before} -> {after}") # idempotency, second run should log rows N->N
+        for table, _, _ in TABLES.values():
+            endpoint = table.removeprefix("raw_")
+            # _load_state updated after every table has loaded, _LOADED touched last.
+            con.execute(f"""
+                INSERT OR REPLACE INTO _load_state
+                SELECT repo, '{endpoint}', max(updated_at), now() FROM {table} GROUP BY repo""")
+    (RAW / "_LOADED").touch()
+
+
 
 # please give your main @flow a name identifiable with your computing ID, such as the example below
 # this will help instructional staff find and review your logs in the prefect server.
 @flow(name="mhx7tz-package-health-flow")
 def package_health_flow():
     extract()
-    # load(), dbt_build(), validate(), model(), plot()
+    load()
+    # dbt_build(), validate(), model(), plot()
 
 if __name__ == "__main__":
     package_health_flow()
