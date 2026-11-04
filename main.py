@@ -11,6 +11,7 @@ API = "https://api.github.com"
 RAW = Path("data/raw")  # landing files
 DB = "packages.duckdb"
 OVERLAP = timedelta(days=3)
+ODOMETER = {"requests": 0}
 
 
 # TASK 1 HELPERS
@@ -55,6 +56,7 @@ class Tasklog:
 
 def get(url, params=None): # piece 1: 1 request + rate limit
     response = client.get(url, params=params)
+    ODOMETER["requests"] += 1
 
     # secondary rate limit (403/429): github tells how long to wait
     if response.status_code in (403, 429):
@@ -141,6 +143,7 @@ def since(watermarks, repo, endpoint):
 def extract():
     log = Tasklog("extract")
     watermarks = read_watermarks()
+    mode = "incremental" if watermarks else "full" # to log the mode
     if (RAW / "_LOADED").exists():
         shutil.rmtree(RAW)
         log.info("Found _LOADED: starting fresh from watermakrs")
@@ -180,6 +183,7 @@ def extract():
             folder = RAW / repo.replace("/", "__") / endpoint
             if not any(folder.rglob("page_*.json")):
                 raise RuntimeError(f"No landing files for {repo} {endpoint}")
+    log.info(f"API odometer: {ODOMETER['requests']} requests this run ({mode})")
 # -----------------TASK 2---------------------------
 
 # MAPPING FROM ENDPOINT TO TABLE
