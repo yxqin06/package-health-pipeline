@@ -1,15 +1,16 @@
 # put your prefect flow here
-import os, json, time, httpx, pandas as pd, duckdb, logging
+import os, json, time, httpx, pandas as pd, duckdb, logging, shutil
 from pathlib import Path
 from prefect import flow, task, get_run_logger
 from prefect.blocks.system import Secret
-import httpx
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 REPOS = ["networkx/networkx"] # Set A: numpy, statsmodels, networkx. add the other 2 back in later
 WINDOW_START = "2026-01-01T00:00:00Z" # switch back to 2024-01-01T00:00:00Z at the end
 API = "https://api.github.com"
 RAW = Path("data/raw")  # landing files
+DB = "packages.duckdb"
+OVERLAP = timedelta(days=3)
 
 
 # TASK 1 HELPERS
@@ -72,8 +73,6 @@ def get(url, params=None): # piece 1: 1 request + rate limit
 
     return response
 
-
-
 def page_path(repo, endpoint, page): # landing files
     return RAW / repo.replace("/", "__") / endpoint / f"page_{page:04d}.json" # / joins path piece. 04d formats int as 4 digits, padded w 0s
 
@@ -86,7 +85,7 @@ def save_page(repo, endpoint, page, url, data, next_url):
         "url": url,
         "page": page,
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        # "next_url": next_url,
+        "next_url": next_url,
         "data": data,
     }
     tmp = path.with_suffix(".json.tmp") # with_suffix swaps extension
@@ -98,7 +97,6 @@ def load_page(path):
         return json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None # if either step fails return None
-
 
 # pagination as a generator
 # httpx parses the Link header into response.links, a dict of dicts as {"next": {"url": "...", "last": {...}}}
@@ -122,16 +120,43 @@ def fetch_endpoint(repo, endpoint, url, params=None, stop=None):
         url, params, page = next_url, None, page + 1
     return records, requests_made
 
+# returns a dict, or {} on the very first run
+def read_watermarks():
+    if not Path(DB).exists():
+        return {}
+    with duckdb.connect(DB, read_only=True) as con: # task 1 can't change by accident if read only
+        rows = con.sql("SELECT repo, endpoint, max_updated_at FROM _load_state").fetchall()
+    return {(repo, endpoint): ts.strftime("%Y-%m-%dT%H:%M:%SZ") for repo, endpoint, ts in rows if ts} # if ts skips a NULL watermark
+
+# overlap buffer - start a few days before the watermark. refetching records is okay bc Task 2 upserts
+def since(watermarks, repo, endpoint):
+    wm = watermarks.get((repo, endpoint))
+    if wm is None:
+        return WINDOW_START # first run for this repo/endpoint
+    start = datetime.strptime(wm, "%Y-%m-%dT%H:%M:%SZ") - OVERLAP
+    return max(start.strftime("%Y-%m-%dT%H:%M:%SZ"), WINDOW_START)   # never go before the window
+
 # -----------------TASK 1----------------------------------
 @task(retries=3, retry_delay_seconds=[30, 120, 600])
 def extract():
     log = Tasklog("extract")
+    watermarks = read_watermarks()
+    if (RAW / "_LOADED").exists():
+        shutil.rmtree(RAW)
+        log.info("Found _LOADED: starting fresh from watermakrs")
+    else:
+        log.info("No _LOADED: resuming from files on disk")
+    log.info(f"Watermarks: {watermarks or 'none (first run, full window)'}")
+
     for repo in REPOS:
+        commits_since = since(watermarks, repo, "commits")
+        pulls_since = since(watermarks, repo, "pull_requests")
+
         # 1-3: the three list endpoints
         for endpoint, params, stop in [
-            ("commits", {"since": WINDOW_START, "per_page": 100}, None),
+            ("commits", {"since": commits_since, "per_page": 100}, None),
             ("pulls", {"state": "all", "sort": "updated", "direction": "desc", "per_page": 100},
-                        lambda d: not d or d[-1]["updated_at"] < WINDOW_START),
+                        lambda d: not d or d[-1]["updated_at"] < pulls_since),
             ("releases", {"per_page": 100}, None),
         ]:
             records, reqs = fetch_endpoint(repo, endpoint, f"{API}/repos/{repo}/{endpoint}", params, stop)
@@ -141,7 +166,7 @@ def extract():
         pr_numbers = [pr["number"]
                       for f in sorted((RAW / repo.replace("/", "__") / "pulls").glob("page_*.json"))
                       for pr in load_page(f)["data"]
-                      if pr["created_at"] >= WINDOW_START]
+                      if pr["created_at"] >= WINDOW_START and pr["updated_at"] >= pulls_since]
         total, total_reqs = 0, 0
         for n in pr_numbers:
             records, reqs = fetch_endpoint(repo, f"reviews/{n}", 
@@ -151,13 +176,11 @@ def extract():
         log.info(f"{repo} reviews: {total} records across {len(pr_numbers)} PRs, {total_reqs} requests")
 
         # self-check: make sure we have at least one record for each endpoint
-        for endpoint in ["commits", "pulls", "releases", "reviews"]:
+        for endpoint in ["commits", "pulls", "releases"] + (["reviews"] if pr_numbers else []):
             folder = RAW / repo.replace("/", "__") / endpoint
             if not any(folder.rglob("page_*.json")):
                 raise RuntimeError(f"No landing files for {repo} {endpoint}")
 # -----------------TASK 2---------------------------
-
-DB = "packages.duckdb"
 
 # MAPPING FROM ENDPOINT TO TABLE
 # folder name -> (table, natural key, updated_at field)
