@@ -5,6 +5,7 @@ from prefect import flow, task, get_run_logger
 from prefect.blocks.system import Secret
 import httpx
 from datetime import datetime, timezone
+import logging
 
 REPOS = ["networkx/networkx"] # Set A: numpy, statsmodels, networkx. add the other 2 back in later
 WINDOW_START = "2026-01-01T00:00:00Z" # switch back to 2024-01-01T00:00:00Z at the end
@@ -27,6 +28,30 @@ client = httpx.Client(
     },
     timeout=30,
 )
+
+class Tasklog:
+    def __init__(self, name):
+        self.prefect = get_run_logger()
+        self.file = logging.getLogger(f"pipeline.{name}")
+        if not self.file.handlers:  # retries rerun the task, don't add a second file handler
+            Path("logs").mkdir(exist_ok=True)
+            handler = logging.FileHandler(f"logs/{name}.log")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            self.file.addHandler(handler)
+            self.file.setLevel(logging.INFO)
+            self.file.propagate = False # keep these lines out of other loggers
+    def info(self, msg):
+        self.prefect.info(msg)
+        self.file.info(msg)
+
+    def warning(self, msg):
+        self.prefect.warning(msg)
+        self.file.warning(msg)
+
+    def error(self, msg):
+        self.prefect.error(msg)
+        self.file.error(msg)
+        
 
 def get(url, params=None): # piece 1: 1 request + rate limit
     response = client.get(url, params=params)
@@ -62,7 +87,7 @@ def save_page(repo, endpoint, page, url, data, next_url):
         "url": url,
         "page": page,
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "next_url": next_url,
+        # "next_url": next_url,
         "data": data,
     }
     tmp = path.with_suffix(".json.tmp") # with_suffix swaps extension
@@ -75,9 +100,6 @@ def load_page(path):
     except (FileNotFoundError, json.JSONDecodeError):
         return None # if either step fails return None
 
-
-
-def paginate(url, params=None): ...
 
 # pagination as a generator
 # httpx parses the Link header into response.links, a dict of dicts as {"next": {"url": "...", "last": {...}}}
@@ -104,7 +126,7 @@ def fetch_endpoint(repo, endpoint, url, params=None, stop=None):
 # TASK 1 
 @task(retries=3, retry_delay_seconds=[30, 120, 600])
 def extract():
-    log = get_run_logger()
+    log = Tasklog("extract")
     for repo in REPOS:
         # 1-3: the three list endpoints
         for endpoint, params, stop in [
@@ -121,12 +143,13 @@ def extract():
                       for f in sorted((RAW / repo.replace("/", "__") / "pulls").glob("page_*.json"))
                       for pr in load_page(f)["data"]
                       if pr["created_at"] >= WINDOW_START]
-        total = 0
+        total, total_reqs = 0, 0
         for n in pr_numbers:
             records, reqs = fetch_endpoint(repo, f"reviews/{n}", 
                                            f"{API}/repos/{repo}/pulls/{n}/reviews", {"per_page": 100})
             total += records
-        log.info(f"{repo} reviews: {total} records across {len(pr_numbers)} PRs")
+            total_reqs += reqs
+        log.info(f"{repo} reviews: {total} records across {len(pr_numbers)} PRs, {total_reqs} requests")
 
         # self-check: make sure we have at least one record for each endpoint
         for endpoint in ["commits", "pulls", "releases", "reviews"]:
