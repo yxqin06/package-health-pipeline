@@ -2,11 +2,17 @@
 import shutil
 import duckdb, pandas as pd
 from prefect import flow, task
+from pathlib import Path
+from prefect_dbt import PrefectDbtRunner, PrefectDbtSettings
+from pipeline.validate import check_completeness, flag_outliers, describe
+
 
 from pipeline.config import REPOS, WINDOW_START, API, RAW, DB
 from pipeline.github_api import fetch_endpoint, load_page, ODOMETER
 from pipeline.db import TABLES, create_tables, read_rows, read_watermarks, since
 from pipeline.tasklog import Tasklog
+
+DBT_DIR = Path(__file__).parent
 
 # -----------------TASK 1----------------------------------
 @task(retries=3, retry_delay_seconds=[30, 120, 600])
@@ -81,7 +87,31 @@ def load():
                 SELECT repo, '{endpoint}', max(updated_at), now() FROM {table} GROUP BY repo""")
     (RAW / "_LOADED").touch()
 
+# -----------------TASK 3---------------------------
+@task
+def dbt_build():
+    log = Tasklog("dbt_build")
+    log.info("Running dbt build (models + tests)")
+    runner = PrefectDbtRunner(
+        settings=PrefectDbtSettings(project_dir=str(DBT_DIR), profiles_dir=str(DBT_DIR))
+    )
+    result = runner.invoke(["build"])  # raises if any model or test fails, so the flow fails
+    log.info(f"dbt build finished, success={result.success}")
+    return result
 
+# -----------------TASK 4---------------------------
+@task
+def validate():
+    log = Tasklog("validate")
+    with duckdb.connect(DB, read_only=True) as con:
+        failures = check_completeness(con, log)
+        flag_outliers(con, log)
+        describe(con, log)
+    if failures:
+        for f in failures:
+            log.error(f)
+        raise RuntimeError(f"Validation failed: {len(failures)} problem(s)")
+    log.info("All completeness checks passed")
 
 # please give your main @flow a name identifiable with your computing ID, such as the example below
 # this will help instructional staff find and review your logs in the prefect server.
@@ -89,7 +119,9 @@ def load():
 def package_health_flow():
     extract()
     load()
-    # dbt_build(), validate(), model(), plot()
+    dbt_build()
+    validate()
+    # model(), plot()
 
 if __name__ == "__main__":
     package_health_flow()
