@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: main
+    description: Raw GitHub API records loaded by the Prefect load task (one row per repo, id).
+    tables:
+      - name: raw_commits
+        description: One row per commit; payload is the unmodified API JSON.
+      - name: raw_pull_requests
+        description: One row per pull request.
+      - name: raw_pr_reviews
+        description: One row per PR review.
+      - name: raw_releases
+        description: One row per release.

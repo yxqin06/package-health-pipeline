@@ -13,3 +13,5 @@ __pycache__/
 .env
 .vscode/
 !pipeline/github_api.py
+.user.yml
+

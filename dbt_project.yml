@@ -20,8 +20,13 @@ clean-targets:         # directories to be removed by `dbt clean`
 # files using the `{{ config(...) }}` macro.
 
 # include additional dirs as needed below, not just "example"
+vars:
+  window_start: '2024-01-01'
+  
 models:
   package_health:
-    # Config indicated by + and applies to all files under models/example/
-    example:
+    staging:
       +materialized: view
+    marts:
+      +materialized: table
+
