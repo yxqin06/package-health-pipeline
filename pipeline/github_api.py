@@ -1,30 +1,54 @@
 # everything w landing files and talks to github
-import os, json, time, httpx
+import os, json, time, threading, httpx
 from datetime import datetime, timezone
 from prefect.blocks.system import Secret
 from pipeline.config import RAW
 
 ODOMETER = {"requests": 0}
 
+# SHARED LIMITER: the repos are fetched in parallel threads (Prefect task mapping), but they all use one token
+# and therefore one 5,000/hour quota. Every thread goes through get(), so the limiter lives here:
+#   - IN_FLIGHT caps how many requests are open at once (GitHub asks for no heavy concurrency)
+#   - PAUSE is a shared "nobody sends until this time": when any thread sees the quota running low or hits a
+#     secondary limit, every thread waits, not just the one that noticed
+#   - LOCK makes the odometer and PAUSE updates safe when two threads change them at the same moment
+MAX_IN_FLIGHT = 4
+LOW_WATER = 50  # higher than the sequential threshold, because up to MAX_IN_FLIGHT requests can be mid-flight
+IN_FLIGHT = threading.BoundedSemaphore(MAX_IN_FLIGHT)
+LOCK = threading.Lock()
+PAUSE = {"until": 0.0}
+
+
+def pause_all(until):
+    with LOCK:
+        PAUSE["until"] = max(PAUSE["until"], until)
+
+
 # TASK 1 HELPERS
 def get(url, params=None): # piece 1: 1 request + rate limit
-    response = client.get(url, params=params)
-    ODOMETER["requests"] += 1
+    with IN_FLIGHT:  # wait for a free slot
+        wait = PAUSE["until"] - time.time()
+        if wait > 0:
+            time.sleep(wait)  # another thread paused everyone
+        response = client.get(url, params=params)
+    with LOCK:
+        ODOMETER["requests"] += 1
 
     # secondary rate limit (403/429): github tells how long to wait
     if response.status_code in (403, 429):
         wait = int(response.headers.get("Retry-After", 60))
+        pause_all(time.time() + wait)
         time.sleep(wait)
         raise RuntimeError(f"Secondary rate limit on {url}; waited {wait}s") # Prefect retries
 
     response.raise_for_status() # 5xx/404 -> exception -> Prefect retries (5xx) or fails (404)
 
-    # Primary rate limit: sleep before running out of requests
+    # Primary rate limit: pause every thread before the shared quota runs out
     remaining = int(response.headers["X-RateLimit-Remaining"])
-    if remaining < 10:  # threshold so that other requests running at the same time and retries don't push over the limit
+    if remaining < LOW_WATER:
         reset = int(response.headers["X-RateLimit-Reset"])
-        # +5s buffer for clock differences
-        time.sleep(max(reset - time.time(), 0) + 5) # reset is an absolute time, and sleep needs a duration
+        pause_all(reset + 5)  # +5s buffer for clock differences; reset is an absolute time
+        time.sleep(max(reset + 5 - time.time(), 0))
 
     return response
 

@@ -370,5 +370,32 @@ GitHub API calls. I triggered one run manually from the Prefect UI; the command 
 [DEPLOYMENTS.md](DEPLOYMENTS.md). Each pod starts with an empty disk, so a run on this pool is a full run.
 Making it incremental would need `packages.duckdb` on persistent storage (e.g. a volume or S3).
 
+### Concurrent fetching (implemented)
+Extract is split into `prepare_extract` (resume vs. fresh, watermarks), `extract_repo` (one per repo), and
+`finish_extract` (odometer). The flow maps `extract_repo` over the three repos with Prefect task mapping
+(`extract_repo.map(REPOS, watermarks=unmapped(watermarks))`) on a `ThreadPoolTaskRunner`, so each repo is
+fetched in its own thread with its own retries. Each repo writes only to its own `data/raw/<owner>__<repo>/`
+folder, so resume works the same as before.
+
+All threads share one token and one 5,000/hour quota, so the **shared limiter** lives in `get()`, which every request goes through:
+- a `BoundedSemaphore(4)` caps how many requests are open at once,
+- a shared `PAUSE` time: when any thread sees `X-RateLimit-Remaining < 50` or gets a 403/429, it sets the pause
+  until the reset or `Retry-After` time, and every thread waits before its next request,
+- a `Lock` protects the odometer and the pause time, so two threads updating them at once can't lose an update.
+
+Incremental run, sequential vs. parallel:
+| Extract | Requests | Extract wall time |
+|---|---|---|
+| Sequential (one repo after another) | 97 | 33.5 s |
+| Parallel (3 repos, task mapping) | 94 | 17.0 s |
+
+```
+numpy/numpy reviews: 163 records across 40 PRs, 40 requests
+Requests per repo: {'numpy/numpy': 44, 'statsmodels/statsmodels': 29, 'networkx/networkx': 21}
+API odometer: 94 requests this run (incremental), extract wall time 17.0s with 3 repos in parallel
+```
+The per-repo counts add up to the odometer total, which confirms the locked counter. The speed-up is limited by
+numpy, the largest repo; the other two finish while it is still fetching reviews.
+
 ### Not implemented
-GraphQL ingestion and concurrent fetching were not attempted.
+GraphQL ingestion was not attempted.
