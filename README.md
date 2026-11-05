@@ -361,5 +361,14 @@ it logged its odometer line, so the full-run total comes from the landing files:
 Most of the full-run cost is the reviews endpoint, which takes one request per PR created in the window
 (about 7,960 of the 8,174 requests; the commit, PR, and release lists together took only about 213).
 
+### Scheduled deployment (implemented)
+`deploy.py` registers `mhx7tz-deployment` on the `uvasds-k8s-pool` work pool with a monthly schedule
+(`Cron("0 0 28 * *", timezone="America/New_York")`, midnight on the 28th). The worker clones this private repo
+at run time using `GitRepository` with the `mhx7tz-pat` Secret block as the credential. The block itself is
+passed, not `.get()`, so the token is never stored in the deployment config. The flow reads the same block for
+GitHub API calls. I triggered one run manually from the Prefect UI; the command and log are in
+[DEPLOYMENTS.md](DEPLOYMENTS.md). Each pod starts with an empty disk, so a run on this pool is a full run.
+Making it incremental would need `packages.duckdb` on persistent storage (e.g. a volume or S3).
+
 ### Not implemented
-GraphQL ingestion, concurrent fetching, and the scheduled deployment were not attempted.
+GraphQL ingestion and concurrent fetching were not attempted.

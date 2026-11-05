@@ -1,5 +1,36 @@
 # Prefect Deployments
 
+## My deployment (mhx7tz)
+Command: `python deploy.py` (script in `deploy.py`; equivalent to
+`prefect deploy ./main.py:package_health_flow --name mhx7tz-deployment --pool uvasds-k8s-pool`)
+
+Registered deployment (`prefect deployment inspect`):
+```
+name: mhx7tz-deployment   flow: mhx7tz-package-health-flow   work pool: uvasds-k8s-pool
+schedule: Cron "0 0 28 * *" (America/New_York)
+job_variables: {'cpu_limit': '2', 'cpu_request': '2', 'memory_limit': '4Gi', 'memory_request': '2Gi'}
+upcoming scheduled runs: 2026-11-28, 2026-12-28, 2027-01-28 (00:00 ET)
+```
+
+**Run history (all manual runs triggered from the Prefect UI on 2026-11-04):**
+
+1. First manual run. The worker cloned the private repo with the `mhx7tz-pat` Secret, then failed at startup.
+   That version of the deployment set `EXTRA_PIP_PACKAGES` with pinned versions, and the class image already
+   ships dbt in a read-only site-packages:
+   ```
+   Using Python 3.12.15 environment at: /usr/local
+   Resolved 149 packages in 1.35s
+   Prepared 1 package in 169ms
+   error: failed to remove file `/usr/local/lib/python3.12/site-packages/dbt/__init__.py`: Read-only file system (os error 30)
+   ```
+   Fix: removed `EXTRA_PIP_PACKAGES` so `job_variables` match the values above, and re-ran `python deploy.py`.
+
+2. Manual run `aromatic-civet` (created 23:37 ET after the redeploy). At submission time it is in state **Late**:
+   the work pool's concurrency limit is 10, and the pool had 11 active runs from other students
+   (9 Submitting, 1 Running, 1 Cancelling), so no pod had been started for it yet. 
+   A fresh pod has no `packages.duckdb` or `data/raw/`, so it will be a full run (≈ 70 min locally).
+
+   
 All previous in-class examples of Prefect flows have run (executed) on student laptops, while their logging and output has been visible through the SDS Prefect server https://sds-prefect.pods.uvarc.io/.
 
 However, an advanced feature of Prefect is that it can run scheduled or "detached" flows on the server itself. 
@@ -112,3 +143,4 @@ See the [NYC-Taxi-Monthly](https://sds-prefect.pods.uvarc.io/v2/deployments/depl
 The savvy BSDS student will recognize that some outputs such as plots will not be available since they are built into the remote environment executing the code. This is okay ;^)
 
 (In production the plots would be copied off to remote storage like S3, etc.)
+
