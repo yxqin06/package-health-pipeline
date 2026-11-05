@@ -25,10 +25,26 @@ upcoming scheduled runs: 2026-11-28, 2026-12-28, 2027-01-28 (00:00 ET)
    ```
    Fix: removed `EXTRA_PIP_PACKAGES` so `job_variables` match the values above, and re-ran `python deploy.py`.
 
-2. Manual run `aromatic-civet` (created 23:37 ET after the redeploy). At submission time it is in state **Late**:
-   the work pool's concurrency limit is 10, and the pool had 11 active runs from other students
-   (9 Submitting, 1 Running, 1 Cancelling), so no pod had been started for it yet. 
-   A fresh pod has no `packages.duckdb` or `data/raw/`, so it will be a full run (≈ 70 min locally).
+2. Manual run `aromatic-civet` (created 23:37 ET after the redeploy). It waited in state **Late** at first because
+   the work pool was at its concurrency limit (10) with other students' runs, then started at 23:52.
+   The clone with the Secret block succeeded, and the flow is extracting:
+   ```
+   11:52:38 PM  Worker 'KubernetesWorker 59b8229a-...' submitting flow run '30114418-0095-45e9-b631-7e318d81b102'
+   11:52:39 PM  Creating Kubernetes job...
+   11:52:39 PM  Kubernetes job 'aromatic-civet-nmgv5' created in namespace 'uvasds-services'
+   11:52:39 PM  Flow run 'aromatic-civet' submitted to infrastructure
+   11:52:43 PM  Running 1 deployment pull step(s)
+   11:52:43 PM  Executing deployment step: git_clone
+   11:52:44 PM  Deployment step 'git_clone' completed successfully
+   11:52:44 PM  All deployment steps completed successfully
+   11:52:49 PM  Beginning flow run 'aromatic-civet' for flow 'mhx7tz-package-health-flow'
+   11:52:49 PM  No _LOADED: resuming from files on disk
+   11:52:49 PM  Watermarks: none (first run, full window)
+   11:53:15 PM  numpy/numpy commits: 7744 records, 78 requests
+   11:54:07 PM  numpy/numpy pulls: 5900 records, 59 requests
+   11:54:07 PM  numpy/numpy releases: 149 records, 2 requests
+   ```
+   A fresh pod has no `packages.duckdb` or `data/raw/`, so this is a full run (≈ 70 min locally).
 
    
 All previous in-class examples of Prefect flows have run (executed) on student laptops, while their logging and output has been visible through the SDS Prefect server https://sds-prefect.pods.uvarc.io/.
