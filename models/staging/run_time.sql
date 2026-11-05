@@ -1,5 +1,5 @@
--- one row: the pipeline's "run time" = newest fetched_at across all raw tables (UTC).
--- Using data time instead of now() means rebuilding without new data gives identical results.
+-- one row: the pipeline's runtime = newest fetched_at across all raw tables (UTC)
+-- Using data time instead of now() so rebuilding without new data gives same results
 select timezone('UTC', max(fetched_at)) as run_time
 from (
     select fetched_at from {{ source('raw', 'raw_commits') }}
