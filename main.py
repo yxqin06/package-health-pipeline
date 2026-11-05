@@ -5,6 +5,8 @@ from prefect import flow, task
 from pathlib import Path
 from prefect_dbt import PrefectDbtRunner, PrefectDbtSettings
 from pipeline.validate import check_completeness, flag_outliers, describe
+from pipeline.model import score
+from pipeline.plots import make_plots
 
 
 from pipeline.config import REPOS, WINDOW_START, API, RAW, DB
@@ -103,7 +105,7 @@ def dbt_build():
 @task
 def validate():
     log = Tasklog("validate")
-    with duckdb.connect(DB, read_only=True) as con:
+    with duckdb.connect(DB) as con: 
         failures = check_completeness(con, log)
         flag_outliers(con, log)
         describe(con, log)
@@ -113,6 +115,20 @@ def validate():
         raise RuntimeError(f"Validation failed: {len(failures)} problem(s)")
     log.info("All completeness checks passed")
 
+# -----------------TASK 5-------------------------
+@task
+def model():
+    log = Tasklog("model")
+    with duckdb.connect(DB) as con:  # write connection: the ranking goes back into the database
+        return score(con, log)
+
+# -----------------TASK 6---------------------------
+@task
+def plot(ranking):
+    log = Tasklog("plot")
+    with duckdb.connect(DB) as con:
+        make_plots(con, ranking, log)
+
 # please give your main @flow a name identifiable with your computing ID, such as the example below
 # this will help instructional staff find and review your logs in the prefect server.
 @flow(name="mhx7tz-package-health-flow")
@@ -121,7 +137,8 @@ def package_health_flow():
     load()
     dbt_build()
     validate()
-    # model(), plot()
+    ranking = model()
+    plot(ranking)
 
 if __name__ == "__main__":
     package_health_flow()
